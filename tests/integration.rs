@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
@@ -36,26 +36,36 @@ fn app(dir: &Path, token: Option<&str>) -> Router {
     router(AppState::new(store, token))
 }
 
-async fn rpc(app: &Router, body: Value, token: Option<&str>) -> (StatusCode, Value) {
-    let mut req = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(t) = token {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+async fn post(
+    app: &Router,
+    body: impl Into<Body>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Bytes) {
+    let mut req = Request::builder().method("POST").uri("/mcp");
+    for &(name, value) in headers {
+        req = req.header(name, value);
     }
     let resp = app
         .clone()
-        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .oneshot(req.body(body.into()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-    };
+    (status, bytes)
+}
+
+const JSON: (&str, &str) = ("content-type", "application/json");
+const VERSION: (&str, &str) = ("mcp-protocol-version", "2025-06-18");
+
+async fn rpc(app: &Router, body: Value, token: Option<&str>) -> (StatusCode, Value) {
+    let auth = token.map(|t| format!("Bearer {t}"));
+    let mut headers = vec![JSON];
+    if let Some(value) = auth.as_deref() {
+        headers.push(("authorization", value));
+    }
+    let (status, bytes) = post(app, body.to_string(), &headers).await;
+    let value = serde_json::from_slice(&bytes).unwrap();
     (status, value)
 }
 
@@ -101,27 +111,52 @@ async fn health_endpoint_reports_status() {
     assert_eq!(body["auth_enabled"], false);
 }
 
-#[tokio::test]
-async fn initialize_and_tools_list() {
-    let dir = TempDir::new();
-    let app = app(dir.path(), None);
-    let (status, body) = rpc(
-        &app,
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } } }),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(body["result"]["serverInfo"]["name"], "memory-nexus-mcp");
-    assert!(body["result"]["capabilities"]["tools"].is_object());
-
-    let (_, body) = rpc(
-        &app,
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-        None,
-    )
-    .await;
+async fn initialize_and_tools_list(app: &Router) {
+    let params = json!({
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1"}
+    });
+    let mut body = Value::Null;
+    for (request, headers, expected) in [
+        (
+            json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":params}),
+            vec![JSON],
+            StatusCode::OK,
+        ),
+        (
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            vec![JSON, VERSION],
+            StatusCode::ACCEPTED,
+        ),
+        (
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            vec![JSON, VERSION],
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, bytes) = post(app, request.to_string(), &headers).await;
+        assert_eq!(status, expected, "{request}");
+        if status == StatusCode::ACCEPTED {
+            assert_eq!(bytes.len(), 0);
+            println!(
+                "notifications/initialized {} ({} bytes)",
+                status.as_u16(),
+                bytes.len()
+            );
+            continue;
+        }
+        body = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["id"], request["id"]);
+        if request["method"] == "initialize" {
+            assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
+            assert_eq!(body["result"]["serverInfo"]["name"], "memory-nexus-mcp");
+            assert!(body["result"]["capabilities"]["tools"].is_object());
+            println!(
+                "initialize {}",
+                body["result"]["protocolVersion"].as_str().unwrap()
+            );
+        }
+    }
     let names: Vec<&str> = body["result"]["tools"]
         .as_array()
         .unwrap()
@@ -139,6 +174,56 @@ async fn initialize_and_tools_list() {
         ]
     );
 
+    println!("tools/list {} tools", names.len());
+}
+
+#[tokio::test]
+async fn demo_round_trip() {
+    let dir = TempDir::new();
+    let app = app(dir.path(), None);
+    initialize_and_tools_list(&app).await;
+
+    let saved = structured(
+        &call(
+            &app,
+            "memory_remember",
+            json!({"title":"Build notes","content":"Run tests before release."}),
+        )
+        .await,
+    );
+    let recall = structured(&call(&app, "memory_recall", json!({})).await);
+    assert_eq!(recall["memories"], json!([saved["memory"]]));
+    println!("memory_remember + memory_recall OK");
+
+    let created = structured(
+        &call(
+            &app,
+            "board_task",
+            json!({"action":"create","title":"Review build"}),
+        )
+        .await,
+    );
+    let mut claim = json!({"action":"claim","id":created["task"]["id"],"agent":"worker-1"});
+    let claimed = structured(&call(&app, "board_task", claim.clone()).await);
+    assert_eq!(claimed["task"]["assignee"], "worker-1");
+    claim["agent"] = json!("worker-2");
+    let duplicate = call(&app, "board_task", claim).await;
+    assert!(is_tool_error(&duplicate));
+    assert!(duplicate["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("already claimed"));
+    println!("board_task duplicate claim rejected");
+
+    drop(app);
+    assert_eq!(Store::open(dir.path()).unwrap().counts().await, (1, 1));
+    println!("Store reopened with 1 memory and 1 task");
+}
+
+#[tokio::test]
+async fn unknown_method_and_tool_are_rejected() {
+    let dir = TempDir::new();
+    let app = app(dir.path(), None);
     let (_, body) = rpc(
         &app,
         json!({ "jsonrpc": "2.0", "id": 3, "method": "does/not/exist" }),
@@ -157,17 +242,130 @@ async fn initialize_and_tools_list() {
 }
 
 #[tokio::test]
-async fn notifications_are_accepted_without_body() {
+async fn rpc_ids_and_initialize_params_are_validated() {
     let dir = TempDir::new();
     let app = app(dir.path(), None);
-    let (status, body) = rpc(
-        &app,
-        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(body, Value::Null);
+    for id in [Value::Null, json!(true), json!(1.5), json!([]), json!({})] {
+        let (status, body) =
+            rpc(&app, json!({"jsonrpc":"2.0","id":id,"method":"ping"}), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], -32600, "{id}");
+        assert_eq!(body["id"], Value::Null);
+    }
+
+    let mut init = json!({"jsonrpc":"2.0","id":-1,"method":"initialize"});
+    let (_, body) = rpc(&app, init.clone(), None).await;
+    assert_eq!(body["error"]["code"], -32602);
+    init["params"] = json!({
+        "protocolVersion":"other", "capabilities":{}, "clientInfo":{"name":"test","version":"1"}
+    });
+    let (_, body) = rpc(&app, init.clone(), None).await;
+    assert_eq!(body["id"], -1);
+    assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
+
+    for (field, invalid) in [
+        ("protocolVersion", json!(123)),
+        ("protocolVersion", json!(" ")),
+        ("capabilities", json!([])),
+        ("clientInfo", json!({"name":"test"})),
+        ("clientInfo", json!({"version":"1"})),
+        ("clientInfo", json!({"name":1,"version":false})),
+        ("clientInfo", json!({"name":"","version":"1"})),
+    ] {
+        let mut request = init.clone();
+        request["params"].as_object_mut().unwrap().remove(field);
+        for replacement in [None, Some(invalid)] {
+            if let Some(value) = replacement {
+                request["params"][field] = value;
+            }
+            let (status, body) = rpc(&app, request.clone(), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["error"]["code"], -32602, "{request}");
+            assert_eq!(body["id"], -1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_headers_are_checked_before_body_collection() {
+    let dir = TempDir::new();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let protected = router(AppState::new(
+        store.clone(),
+        Some(&Uuid::new_v4().to_string()),
+    ));
+    let app = router(
+        AppState::new(store, None).with_allowed_origins(vec!["https://client.example".into()]),
+    );
+    let oversized = Bytes::from(vec![b'x'; memory_nexus_mcp::server::MAX_BODY_BYTES + 1]);
+    assert_eq!(
+        post(&protected, oversized.clone(), &[JSON]).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for (headers, expected) in [
+        (vec![JSON], StatusCode::OK),
+        (vec![JSON, VERSION], StatusCode::OK),
+        (
+            vec![("content-type", "Application/JSON; charset=utf-8")],
+            StatusCode::OK,
+        ),
+        (
+            vec![JSON, ("origin", "http://localhost:3000")],
+            StatusCode::OK,
+        ),
+        (vec![JSON, ("origin", "https://127.0.0.1")], StatusCode::OK),
+        (vec![JSON, ("origin", "http://[::1]:8080")], StatusCode::OK),
+        (
+            vec![JSON, ("origin", "https://client.example")],
+            StatusCode::OK,
+        ),
+        (
+            vec![JSON, ("origin", "https://client.example:1234")],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            vec![JSON, ("origin", "https://localhost.example")],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            vec![JSON, ("origin", "http://other.example@localhost")],
+            StatusCode::FORBIDDEN,
+        ),
+        (vec![JSON, ("origin", "null")], StatusCode::FORBIDDEN),
+        (
+            vec![
+                JSON,
+                ("origin", "http://localhost"),
+                ("origin", "https://other.example"),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        (vec![], StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (
+            vec![("content-type", "text/plain")],
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            vec![("content-type", "application/jsonp")],
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            vec![JSON, ("mcp-protocol-version", "other")],
+            StatusCode::BAD_REQUEST,
+        ),
+        (vec![JSON, VERSION, VERSION], StatusCode::BAD_REQUEST),
+    ] {
+        let payload = if expected.is_success() {
+            Bytes::from_static(br#"{"jsonrpc":"2.0","method":"ping","id":1}"#)
+        } else {
+            oversized.clone()
+        };
+        assert_eq!(
+            post(&app, payload, &headers).await.0,
+            expected,
+            "{headers:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -180,6 +378,7 @@ async fn parse_errors_are_reported() {
             Request::builder()
                 .method("POST")
                 .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{not json"))
                 .unwrap(),
         )
@@ -193,16 +392,17 @@ async fn parse_errors_are_reported() {
 #[tokio::test]
 async fn bearer_auth_accepts_and_rejects() {
     let dir = TempDir::new();
-    let app = app(dir.path(), Some("test-secret-value"));
+    let credential = Uuid::new_v4().to_string();
+    let app = app(dir.path(), Some(&credential));
     let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
 
     let (status, _) = rpc(&app, init.clone(), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, _) = rpc(&app, init.clone(), Some("wrong-secret")).await;
+    let (status, _) = rpc(&app, init.clone(), Some(&Uuid::new_v4().to_string())).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, body) = rpc(&app, init.clone(), Some("test-secret-value")).await;
+    let (status, body) = rpc(&app, init.clone(), Some(&credential)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["result"].is_object());
 
@@ -553,11 +753,48 @@ async fn state_survives_restart_and_is_written_atomically() {
     assert_eq!(tasks["count"], 1);
 }
 
-#[tokio::test]
-async fn corrupt_state_file_is_not_silently_discarded() {
+#[test]
+fn corrupt_state_file_is_not_silently_discarded() {
     let dir = TempDir::new();
-    fs::write(dir.path().join(STATE_FILE), "{ broken").unwrap();
-    assert!(Store::open(dir.path()).is_err());
+    let path = dir.path().join(STATE_FILE);
+    for invalid in [
+        "",
+        " \n\t",
+        "{ broken",
+        "[[],[]]",
+        "{}",
+        r#"{"memories":[]}"#,
+        r#"{"tasks":[]}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        let err = Store::open(dir.path()).err().expect("invalid snapshot");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+}
+
+#[test]
+fn snapshot_rejects_invalid_task_ownership() {
+    let dir = TempDir::new();
+    let path = dir.path().join(STATE_FILE);
+    for (status, assignee) in [
+        ("claimed", None),
+        ("claimed", Some(" ")),
+        ("completed", None),
+        ("open", Some("worker")),
+    ] {
+        let mut task = json!({
+            "id":"task-1", "title":"Test", "status":status, "created_by":"agent",
+            "created_at":"2025-01-01T00:00:00Z", "updated_at":"2025-01-01T00:00:00Z"
+        });
+        if let Some(owner) = assignee {
+            task["assignee"] = json!(owner);
+        }
+        fs::write(&path, json!({"tasks":[task], "memories":[]}).to_string()).unwrap();
+        let err = Store::open(dir.path()).err().expect("invalid task");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("assignee"));
+    }
 }
 
 #[test]
@@ -683,29 +920,18 @@ async fn oversized_mcp_body_returns_413_payload_too_large() {
 #[tokio::test]
 async fn bearer_auth_is_case_insensitive_and_rejects_blank_tokens() {
     let dir = TempDir::new();
-    let app = app(dir.path(), Some("s3cr3t-token"));
+    let credential = Uuid::new_v4().to_string();
+    let app = app(dir.path(), Some(&credential));
     let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
 
     for (header_val, expected) in [
-        ("BEARER s3cr3t-token", StatusCode::OK),
-        ("bearer   s3cr3t-token  ", StatusCode::OK),
-        ("Bearer   ", StatusCode::UNAUTHORIZED),
-        ("Basic s3cr3t-token", StatusCode::UNAUTHORIZED),
+        (format!("BEARER {credential}"), StatusCode::OK),
+        (format!("bearer   {credential}  "), StatusCode::OK),
+        ("Bearer   ".into(), StatusCode::UNAUTHORIZED),
+        (format!("Basic {credential}"), StatusCode::UNAUTHORIZED),
     ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/mcp")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::AUTHORIZATION, header_val)
-                    .body(Body::from(ping.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), expected, "header={header_val}");
+        let (status, _) = post(&app, ping.clone(), &[JSON, ("authorization", &header_val)]).await;
+        assert_eq!(status, expected);
     }
 }
 
@@ -758,40 +984,29 @@ async fn token_saving_formats_shrink_payload_monotonically_for_100_memories() {
         );
     }
 
-    let full = structured(
-        &call(
-            &app,
-            "memory_recall",
-            json!({ "limit": 100, "format": "full" }),
-        )
-        .await,
-    );
-    let brief = structured(
-        &call(
-            &app,
-            "memory_recall",
-            json!({ "limit": 100, "format": "brief" }),
-        )
-        .await,
-    );
-    let index = structured(
-        &call(
-            &app,
-            "memory_recall",
-            json!({ "limit": 100, "format": "index" }),
-        )
-        .await,
-    );
-
-    let full_bytes = serde_json::to_string(&full).unwrap().len();
-    let brief_bytes = serde_json::to_string(&brief).unwrap().len();
-    let index_bytes = serde_json::to_string(&index).unwrap().len();
-
-    println!(
-        "MEASURED_100_MEMORIES full_bytes={full_bytes} brief_bytes={brief_bytes} index_bytes={index_bytes}"
-    );
-    assert!(index_bytes < brief_bytes);
-    assert!(brief_bytes < full_bytes);
-    assert!(brief_bytes * 2 < full_bytes);
-    assert!(index_bytes * 4 < full_bytes);
+    let mut sizes = Vec::new();
+    for format in ["full", "brief", "index"] {
+        let request = json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"memory_recall","arguments":{"limit":100,"format":format}}
+        });
+        let (status, bytes) = post(&app, request.to_string(), &[JSON, VERSION]).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        let result = &response["result"];
+        let payload = structured(result);
+        assert_eq!(payload["count"], 100);
+        let mirror: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(mirror, payload);
+        let structured_bytes = serde_json::to_vec(&payload).unwrap().len();
+        let response_bytes = bytes.len();
+        println!("MEASURED_100_MEMORIES {format} structured_bytes={structured_bytes} response_bytes={response_bytes}");
+        sizes.push((structured_bytes, response_bytes));
+    }
+    for pair in sizes.windows(2) {
+        assert!(pair[0].0 > pair[1].0 && pair[0].1 > pair[1].1);
+    }
+    assert!(sizes[1].0 * 2 < sizes[0].0);
+    assert!(sizes[2].0 * 4 < sizes[0].0);
 }

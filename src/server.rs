@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::http::{header, uri::Authority, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -22,6 +22,7 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub struct AppState {
     pub store: SharedStore,
     token_digest: Option<[u8; 32]>,
+    allowed_origins: Vec<String>,
 }
 
 impl AppState {
@@ -33,7 +34,35 @@ impl AppState {
         Self {
             store,
             token_digest,
+            allowed_origins: Vec::new(),
         }
+    }
+
+    pub fn with_allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_origins = origins;
+        self
+    }
+
+    fn origin_allowed(&self, origin: &str) -> bool {
+        let Some(address) = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        let Ok(authority) = address.parse::<Authority>() else {
+            return false;
+        };
+        let host = authority.host();
+        if address.contains('@') || (address != host && authority.port_u16().is_none()) {
+            return false;
+        }
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+            || self.allowed_origins.iter().any(|allowed| allowed == origin)
     }
 
     pub fn auth_enabled(&self) -> bool {
@@ -87,12 +116,23 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
-async fn mcp_endpoint(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !state.authorized(&headers) {
+// These headers are single-valued. Reject duplicates and non-ASCII values.
+fn valid_header(
+    headers: &HeaderMap,
+    name: &str,
+    required: bool,
+    check: impl FnOnce(&str) -> bool,
+) -> bool {
+    let mut values = headers.get_all(name).iter();
+    match values.next() {
+        None => !required,
+        Some(value) => values.next().is_none() && value.to_str().is_ok_and(check),
+    }
+}
+
+async fn mcp_endpoint(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let headers = request.headers();
+    if !state.authorized(headers) {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -104,6 +144,27 @@ async fn mcp_endpoint(
         )
             .into_response();
     }
+    if !valid_header(headers, "origin", false, |s| state.origin_allowed(s)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !valid_header(headers, "mcp-protocol-version", false, |s| {
+        s == mcp::PROTOCOL_VERSION
+    }) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if !valid_header(headers, "content-type", true, |s| {
+        s.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    }) {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     match mcp::handle(&state.store, &body).await {
         Outcome::Response(value) => Json(value).into_response(),
         Outcome::Accepted => StatusCode::ACCEPTED.into_response(),

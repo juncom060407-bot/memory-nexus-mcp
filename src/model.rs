@@ -80,10 +80,34 @@ pub struct Task {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Snapshot {
-    #[serde(default)]
     pub memories: Vec<Memory>,
-    #[serde(default)]
     pub tasks: Vec<Task>,
+}
+
+impl Snapshot {
+    pub fn validate(&self) -> Result<(), String> {
+        for task in &self.tasks {
+            if let Some(owner) = &task.assignee {
+                clean_required_name("assignee", Some(owner))?;
+            }
+            match task.status {
+                TaskStatus::Open if task.assignee.is_some() => {
+                    return Err("open task cannot have an assignee".into());
+                }
+                TaskStatus::Claimed | TaskStatus::Completed if task.assignee.is_none() => {
+                    return Err(format!(
+                        "{} task requires an assignee",
+                        task.status.as_str()
+                    ));
+                }
+                _ => {}
+            }
+            if !task.status.is_terminal() && task.result.is_some() {
+                return Err("only terminal tasks can have a result".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Output verbosity. `brief` and `index` reduce LLM context usage.
@@ -234,11 +258,11 @@ pub fn clean_tags(tags: &[String]) -> Result<Vec<String>, String> {
             return Err(format!("tag '{tag}' exceeds {MAX_TAG_CHARS} characters"));
         }
         if !out.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            if out.len() == MAX_TAGS {
+                return Err(format!("at most {MAX_TAGS} tags are allowed"));
+            }
             out.push(tag.to_string());
         }
-    }
-    if out.len() > MAX_TAGS {
-        return Err(format!("at most {MAX_TAGS} tags are allowed"));
     }
     Ok(out)
 }
@@ -280,6 +304,19 @@ mod tests {
     fn tags_are_normalized() {
         let tags = vec![" Rust ".into(), "rust".into(), "".into(), "MCP".into()];
         assert_eq!(clean_tags(&tags).unwrap(), vec!["Rust", "MCP"]);
+    }
+
+    #[test]
+    fn tag_limit_stops_at_the_first_excess_unique_tag() {
+        let mut tags: Vec<_> = (0..32).map(|i| format!("tag-{i}")).collect();
+        tags.push(" TAG-0 ".into());
+        assert_eq!(clean_tags(&tags).unwrap().len(), 32);
+        tags.push("extra".into());
+        tags.push("x".repeat(MAX_TAG_CHARS + 1));
+        assert_eq!(
+            clean_tags(&tags).unwrap_err(),
+            "at most 32 tags are allowed"
+        );
     }
 
     #[test]

@@ -2,19 +2,19 @@
 
 A lightweight, high-performance [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server written in safe Rust (`#![forbid(unsafe_code)]`) that lets several AI agents share a common memory and coordinate work through an asynchronous task board.
 
-It speaks JSON-RPC 2.0 over HTTP (`POST /mcp`), persists state safely to disk with exclusive process locking and cancellation-safe commits, and offers compact output views that cut LLM context usage by up to 88.7%.
+It speaks JSON-RPC 2.0 over HTTP (`POST /mcp`), persists state safely to disk with exclusive process locking and cancellation-safe commits, and supports MCP `2025-06-18`. In the [100-memory test](#measured-response-sizes), the `index` view reduced the complete JSON-RPC response body by 85.6%.
 
 ## Features
 
 - **Shared memory**: store (`memory_remember`), recall (`memory_recall`), search (`memory_search`) and pin (`memory_pin`) memories with titles, tags and authors.
 - **Asynchronous task board** (`board_task`): create, claim, complete, cancel, list and get tasks, with validated state transitions, exclusive claim locking, and assignee-verified completion.
-- **Token-saving views**: `memory_recall`, `memory_search` and `board_task` accept `format: "full" | "brief" | "index"`.
+- **Compact views**: `memory_recall`, `memory_search` and `board_task` accept `format: "full" | "brief" | "index"`.
   - `full`: every field.
   - `brief`: metadata plus a 160-character Unicode-safe preview.
   - `index`: metadata only (id, title, tags or status, timestamps).
-- **Read-lock separation & cancellation safety**: read-only tools take a shared `tokio::sync::RwLock` read guard; mutations move an `OwnedRwLockWriteGuard` into `tokio::task::spawn_blocking` over `Arc<Snapshot>` (single clone per commit), so client disconnects cannot release the lock mid-flush.
+- **Read-lock separation & cancellation safety**: read-only tools take a shared `tokio::sync::RwLock` read guard; mutations move an `OwnedRwLockWriteGuard` and an `Arc<File>` holding the process lock into `tokio::task::spawn_blocking`, so client disconnects cannot release the lock mid-flush.
 - **Crash-safe atomic persistence**: each change is streamed with a `BufWriter` into a unique temporary file in the same directory, flushed and `fsync`ed, atomically renamed into place, and followed by a directory `fsync`. An exclusive OS lock (`.nexus.lock` via `std::fs::File::try_lock()`) prevents dual-process corruption, and files use POSIX mode `0o600`.
-- **Readable snapshot**: every change refreshes `MEMORY_SUMMARY.md`, a Markdown view of pinned memories, recent memories and the task board, isolated so a summary-write failure never rolls back an already-committed state file.
+- **Readable snapshot**: after a successful directory sync the server refreshes `MEMORY_SUMMARY.md`, a Markdown view of pinned memories, recent memories and the task board, isolated so a summary-write failure never rolls back an already-committed state file.
 - **Hardened HTTP boundary**: explicit 1 MiB request body limit (`413 Payload Too Large`), RFC 9110 case-insensitive Bearer authentication compared in constant time via SHA-256 + `subtle::ConstantTimeEq`, and fail-closed startup when binding a non-loopback address without `MEMORY_NEXUS_TOKEN`.
 
 ## Architecture
@@ -48,11 +48,32 @@ flowchart LR
 
 ## Quick start
 
-Requirements: Rust 1.89+ (uses `std::fs::File::try_lock()` with zero extra locking crates).
+From the repository root, run the three-minute demo with Rust 1.89+, Bash and Python 3.
+
+```bash
+./scripts/demo.sh
+```
+
+The script builds the release binary, starts it on an OS-assigned loopback port, checks each response, then stops the server and removes its temporary directory. A cold build may take longer. If a local sandbox denies loopback binding, the script reports this and exercises the HTTP router in process. GitHub Actions requires TCP.
+
+Observed output from the in-process run, with test harness lines omitted
+
+```text
+Loopback bind denied. Running the HTTP router in process.
+initialize 2025-06-18
+notifications/initialized 202 (0 bytes)
+tools/list 5 tools
+memory_remember + memory_recall OK
+board_task duplicate claim rejected
+Store reopened with 1 memory and 1 task
+```
+
+### Run a persistent server
 
 ```bash
 git clone https://github.com/juncom060407-bot/memory-nexus-mcp.git
 cd memory-nexus-mcp
+export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release
 
 # Check configuration and data-directory permissions without starting the server
@@ -71,16 +92,17 @@ curl -s http://127.0.0.1:8787/health
 # {"status":"ok","service":"memory-nexus-mcp", ...}
 ```
 
-Call a tool with `curl`:
+Initialize the client, send the initialized notification, then call tools. The server negotiates only `2025-06-18`. The notification returns HTTP 202 with an empty body.
 
 ```bash
-curl -s http://127.0.0.1:8787/mcp \
-  -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_remember","arguments":{"title":"Build notes","content":"Use cargo test for verification.","tags":["rust"],"author":"agent-a"}}}'
-
-curl -s http://127.0.0.1:8787/mcp \
-  -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_recall","arguments":{"limit":10,"format":"index"}}}'
+mcp() {
+  curl -sS http://127.0.0.1:8787/mcp -H 'Content-Type: application/json' "$@"
+}
+mcp -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo","version":"1"}}}'
+version='MCP-Protocol-Version: 2025-06-18'
+mcp -H "$version" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+mcp -H "$version" -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_remember","arguments":{"title":"Build notes","content":"Run tests before release."}}}'
+mcp -H "$version" -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_recall","arguments":{"limit":10,"format":"index"}}}'
 ```
 
 ### Configuration
@@ -88,12 +110,15 @@ curl -s http://127.0.0.1:8787/mcp \
 | Option | Environment variable | Default | Description |
 | --- | --- | --- | --- |
 | `--bind` | `MEMORY_NEXUS_BIND` | `127.0.0.1:8787` | Listen address (non-loopback requires `MEMORY_NEXUS_TOKEN`) |
+| `--allowed-origin` | `MEMORY_NEXUS_ALLOWED_ORIGINS` | loopback only | Additional exact HTTP(S) origins. Repeat the flag or use a comma-separated list. |
 | `--data-dir` | `MEMORY_NEXUS_DATA_DIR` | `./data` | Directory for `nexus-state.json`, `MEMORY_SUMMARY.md`, and `.nexus.lock` |
 | — | `MEMORY_NEXUS_TOKEN` | unset | Enables Bearer authentication on `/mcp` when set |
 | `--dry-run` | — | off | Validate configuration and data-directory permissions, then exit |
 | `--version` | — | — | Print the version and exit |
 
 Command-line flags take precedence over environment variables.
+
+`POST /mcp` checks authentication and headers before reading the body. Send `Content-Type: application/json` (parameters such as `charset=utf-8` are allowed) to avoid HTTP 415. CLI clients may omit `Origin`. A supplied origin must be loopback or explicitly allowed, otherwise the server returns HTTP 403. If present, `MCP-Protocol-Version` must equal `2025-06-18` or the server returns HTTP 400.
 
 ## MCP client configuration
 
@@ -164,19 +189,20 @@ stateDiagram-v2
 
 Tool-level failures (missing records, invalid transitions, validation errors) are returned as MCP tool results with `isError: true`.
 
-## Measured token-saving formats
+## Measured response sizes
 
-Measured locally on 100 stored memories (each with a ~1.2 KB body, 3 tags, and 5 pinned items) returned by `memory_recall(limit=100)`:
+The integration test stores 100 memories with about 1.2 KB of text and three tags each, pins five, then calls `memory_recall(limit=100)` in each format. The first measurement serializes only `result.structuredContent` as compact UTF-8 JSON. The second counts the raw HTTP response body, including the JSON-RPC envelope, structured data and escaped, pretty-printed text mirror. HTTP headers are excluded. Both reductions compare bytes with `full`. Token counts depend on the tokenizer and client.
 
-| Format | JSON payload size | Reduction vs `full` |
-| --- | ---: | ---: |
-| `full` | 150,433 bytes | baseline |
-| `brief` | 36,833 bytes | **-75.5%** |
-| `index` | 16,933 bytes | **-88.7%** |
+| Format | `structuredContent` bytes | Reduction | Full MCP response bytes | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| `full` | 150,433 | baseline | 316,603 | baseline |
+| `brief` | 36,833 | 75.5% | 88,103 | 72.2% |
+| `index` | 16,933 | 88.7% | 45,703 | 85.6% |
 
-Reproduce locally:
+Reproduce the measurements locally with
 
 ```bash
+export PATH="$HOME/.cargo/bin:$PATH"
 cargo test token_saving_formats_shrink_payload_monotonically_for_100_memories -- --nocapture
 ```
 
@@ -190,13 +216,16 @@ cargo test token_saving_formats_shrink_payload_monotonically_for_100_memories --
 
 | Failure mode / threat | Guaranteed behavior | Verifying test |
 | --- | --- | --- |
+| State rename fails | The previous in-memory snapshot remains active | `failed_rename_does_not_publish_the_mutation` |
+| Directory sync fails after rename | The new state is visible in memory and on disk. Durability is uncertain after a crash. Check state before retrying. | `failed_directory_sync_preserves_renamed_snapshot` |
+| Caller and last store drop during save | The worker keeps the directory locked through the save | `cancelled_save_keeps_process_lock_until_worker_finishes` |
 | Dual-process startup on same `--data-dir` | Second `Store::open` fails immediately with `WouldBlock`; succeeds once first exits | `second_store_open_on_same_dir_fails_due_to_exclusive_lock` |
 | 16 agents race to `claim` the same task | Exactly 1 winner; 15 receive conflict errors | `concurrent_task_claims_allow_exactly_one_winner` |
 | Non-assignee or missing `agent` calls `complete` | Rejected with conflict; only matching assignee can complete | `complete_requires_matching_assignee_and_rejects_missing_agent` |
 | Oversized HTTP request (> 1 MiB) | Rejected at HTTP layer with `413 Payload Too Large` | `oversized_mcp_body_returns_413_payload_too_large` |
 | Case-variant or blank Bearer token | RFC 9110 case-insensitive scheme accepted; blank/wrong scheme rejected `401` | `bearer_auth_is_case_insensitive_and_rejects_blank_tokens` |
 | `MEMORY_SUMMARY.md` write fails after state commit | `nexus-state.json` and in-memory state stay consistent; warning logged | `state_commit_survives_summary_file_write_failure` |
-| Corrupted `nexus-state.json` on startup | Startup fails fast instead of silently discarding data | `corrupt_state_file_is_not_silently_discarded` |
+| Empty, malformed or incomplete snapshot, or invalid task ownership | Only a missing file initializes an empty store | `corrupt_state_file_is_not_silently_discarded`, `snapshot_rejects_invalid_task_ownership` |
 
 ## Security notes
 
@@ -208,10 +237,12 @@ cargo test token_saving_formats_shrink_payload_monotonically_for_100_memories --
 ## Development
 
 ```bash
+export PATH="$HOME/.cargo/bin:$PATH"
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
+./scripts/demo.sh
 ```
 
 ## License

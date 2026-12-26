@@ -2,8 +2,8 @@
 //!
 //! Concurrency: readers share a `tokio::sync::RwLock` read guard; only
 //! mutations take the write guard. Mutations are applied to a copy first,
-//! persisted on a blocking thread, and swapped in only after the write
-//! succeeded, so a failed write never leaves memory and disk out of sync.
+//! persisted on a blocking thread, and published at rename. A later failure
+//! to sync the directory leaves the new snapshot visible but durability uncertain.
 //!
 //! Persistence: the snapshot is streamed with a `BufWriter` into a temporary
 //! file in the same directory, flushed and `fsync`ed, then atomically renamed
@@ -32,11 +32,16 @@ pub enum StoreError {
     NotFound(String),
     Conflict(String),
     Io(String),
+    DurabilityUncertain(io::Error),
 }
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            StoreError::DurabilityUncertain(e) => write!(
+                f,
+                "state already replaced, durability uncertain: directory sync failed: {e}"
+            ),
             StoreError::Invalid(m)
             | StoreError::NotFound(m)
             | StoreError::Conflict(m)
@@ -96,7 +101,7 @@ pub struct TaskInput {
 pub struct Store {
     data_dir: PathBuf,
     state: Arc<RwLock<Arc<Snapshot>>>,
-    _lock: File,
+    lock: Arc<File>,
 }
 
 impl Store {
@@ -108,7 +113,13 @@ impl Store {
         let lock = acquire_dir_lock(&data_dir)?;
         let path = data_dir.join(STATE_FILE);
         let state = match fs::read(&path) {
-            Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Snapshot::default(),
+            // Serde also accepts positional arrays for structs. Require named fields.
+            Ok(bytes) if !bytes.trim_ascii_start().starts_with(b"{") => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected a JSON object in {}", path.display()),
+                ));
+            }
             Ok(bytes) => serde_json::from_slice::<Snapshot>(&bytes).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -118,10 +129,16 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Snapshot::default(),
             Err(e) => return Err(e),
         };
+        state.validate().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid snapshot {}: {e}", path.display()),
+            )
+        })?;
         Ok(Self {
             data_dir,
             state: Arc::new(RwLock::new(Arc::new(state))),
-            _lock: lock,
+            lock: Arc::new(lock),
         })
     }
 
@@ -135,27 +152,35 @@ impl Store {
         &self,
         mutate: impl FnOnce(&mut Snapshot) -> StoreResult<T>,
     ) -> StoreResult<T> {
+        self.commit_with_sync(mutate, sync_dir).await
+    }
+
+    async fn commit_with_sync<T>(
+        &self,
+        mutate: impl FnOnce(&mut Snapshot) -> StoreResult<T>,
+        sync: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
+    ) -> StoreResult<T> {
         let mut guard = self.state.clone().write_owned().await;
         let mut next = (**guard).clone();
         let out = mutate(&mut next)?;
         let next = Arc::new(next);
         let dir = self.data_dir.clone();
+        let lock = Arc::clone(&self.lock);
         tokio::task::spawn_blocking(move || {
-            atomic_write_json(&dir.join(STATE_FILE), next.as_ref())?;
-            // Commit point: STATE_FILE is durably renamed on disk, so update memory
-            // before refreshing the derived Markdown summary. Moving the owned write
-            // guard into spawn_blocking also guarantees cancellation safety.
-            *guard = Arc::clone(&next);
-            if let Err(e) =
-                atomic_write_text(&dir.join(SUMMARY_FILE), &render_summary(next.as_ref()))
-            {
+            // Both locks must outlive a cancelled caller, even if it owned the last Store.
+            let _lock = lock;
+            replace_json(&dir.join(STATE_FILE), next.as_ref())
+                .map_err(|e| StoreError::Io(format!("failed to persist state: {e}")))?;
+            // Rename makes the new snapshot visible, even if directory sync fails.
+            *guard = next;
+            sync(&dir).map_err(StoreError::DurabilityUncertain)?;
+            if let Err(e) = atomic_write_text(&dir.join(SUMMARY_FILE), &render_summary(&guard)) {
                 eprintln!("warning: failed to refresh {SUMMARY_FILE}: {e}");
             }
-            Ok::<(), io::Error>(())
+            Ok::<(), StoreError>(())
         })
         .await
-        .map_err(|e| StoreError::Io(format!("persistence task failed: {e}")))?
-        .map_err(|e| StoreError::Io(format!("failed to persist state: {e}")))?;
+        .map_err(|e| StoreError::Io(format!("persistence task failed: {e}")))??;
         Ok(out)
     }
 
@@ -484,45 +509,37 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 
 /// Write `value` to `path` atomically and durably.
 pub fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state.json");
-    let tmp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
-    let result = (|| {
-        let file = create_private_file(&tmp)?;
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, value).map_err(io::Error::other)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
-        fs::rename(&tmp, path)?;
-        sync_dir(dir)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    replace_json(path, value)?;
+    sync_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+fn replace_json<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    replace_file(path, |writer| {
+        serde_json::to_writer_pretty(&mut *writer, value).map_err(io::Error::other)?;
+        writer.write_all(b"\n")
+    })
 }
 
 fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
+    replace_file(path, |writer| writer.write_all(text.as_bytes()))?;
+    sync_dir(path.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+// Return immediately after rename so the caller can publish before syncing.
+fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("summary.md");
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
     let result = (|| {
-        let file = create_private_file(&tmp)?;
-        let mut writer = BufWriter::new(file);
-        writer.write_all(text.as_bytes())?;
+        let mut writer = BufWriter::new(create_private_file(&tmp)?);
+        write(&mut writer)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
-        fs::rename(&tmp, path)?;
-        sync_dir(dir)
+        fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -648,3 +665,106 @@ pub fn render_summary(state: &Snapshot) -> String {
 }
 
 pub type SharedStore = Arc<Store>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    async fn seeded_store(dir: &Path) -> Store {
+        let store = Store::open(dir).unwrap();
+        store
+            .remember(RememberInput {
+                title: "Test".into(),
+                content: "Saved".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    fn pin_first(snapshot: &mut Snapshot) -> StoreResult<()> {
+        snapshot.memories[0].pinned = true;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_rename_does_not_publish_the_mutation() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let store = Store::open(&dir).unwrap();
+        fs::create_dir(dir.join(STATE_FILE)).unwrap();
+        let err = store
+            .remember(RememberInput {
+                title: "Test".into(),
+                content: "Unsaved".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Io(_)));
+        assert_eq!(store.counts().await, (0, 0));
+        assert!(dir.join(STATE_FILE).is_dir());
+        assert!(!dir.join(SUMMARY_FILE).exists());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_directory_sync_preserves_renamed_snapshot() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let store = seeded_store(&dir).await;
+        let err = store
+            .commit_with_sync(pin_first, |_| {
+                Err(io::Error::other("injected sync failure"))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DurabilityUncertain(_)));
+        let disk: Snapshot =
+            serde_json::from_slice(&fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert!(disk.memories[0].pinned);
+        assert_eq!(**store.state.read().await, disk);
+        drop(store);
+        let reopened = Store::open(&dir).unwrap();
+        assert_eq!(**reopened.state.read().await, disk);
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_save_keeps_process_lock_until_worker_finishes() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = seeded_store(&dir).await;
+            let (paused, ready) = tokio::sync::oneshot::channel();
+            let resume = Arc::new(Barrier::new(2));
+            let worker = Arc::clone(&resume);
+            let caller = tokio::spawn(async move {
+                store
+                    .commit_with_sync(pin_first, move |dir| {
+                        paused.send(()).unwrap();
+                        worker.wait();
+                        sync_dir(dir)
+                    })
+                    .await
+            });
+            ready.await.unwrap();
+            caller.abort();
+            let cancelled = caller.await;
+            let reopen = Store::open(&dir);
+            resume.wait();
+            assert!(cancelled.unwrap_err().is_cancelled());
+            assert_eq!(reopen.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        });
+        // Runtime shutdown waits for the detached blocking worker.
+        drop(runtime);
+        let reopened = Store::open(&dir).unwrap();
+        assert!(reopened.state.blocking_read().memories[0].pinned);
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

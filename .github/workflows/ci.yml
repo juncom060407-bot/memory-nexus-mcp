@@ -27,3 +27,5 @@ jobs:
           cargo build --release --locked
           ./target/release/memory-nexus-mcp --version
           ./target/release/memory-nexus-mcp --dry-run --data-dir "$RUNNER_TEMP/memory-nexus-data"
+      - name: Run MCP demo
+        run: ./scripts/demo.sh

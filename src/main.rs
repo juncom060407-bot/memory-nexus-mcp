@@ -23,6 +23,14 @@ struct Cli {
     #[arg(long, env = "MEMORY_NEXUS_BIND", default_value = "127.0.0.1:8787")]
     bind: String,
 
+    /// Additional exact HTTP(S) origins allowed to call /mcp.
+    #[arg(
+        long = "allowed-origin",
+        env = "MEMORY_NEXUS_ALLOWED_ORIGINS",
+        value_delimiter = ','
+    )]
+    allowed_origins: Vec<String>,
+
     /// Directory used for persistent state and the Markdown summary.
     #[arg(long, env = "MEMORY_NEXUS_DATA_DIR", default_value = "./data")]
     data_dir: PathBuf,
@@ -105,7 +113,7 @@ async fn main() {
         );
     }
 
-    let state = AppState::new(store, token.as_deref());
+    let state = AppState::new(store, token.as_deref()).with_allowed_origins(cli.allowed_origins);
     let listener = match tokio::net::TcpListener::bind(bind).await {
         Ok(l) => l,
         Err(e) => {
@@ -113,6 +121,9 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let bind = listener
+        .local_addr()
+        .expect("bound listener has a local address");
     eprintln!(
         "memory-nexus-mcp {} listening on http://{bind} (auth: {})",
         env!("CARGO_PKG_VERSION"),

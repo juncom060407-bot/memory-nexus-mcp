@@ -1,25 +1,12 @@
 //! Minimal MCP (Model Context Protocol) JSON-RPC 2.0 dispatcher.
 
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::model::Format;
 use crate::storage::{RememberInput, SearchInput, SharedStore, StoreError, TaskInput};
 
 pub const SERVER_NAME: &str = "memory-nexus-mcp";
-pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-
-#[derive(Debug, Deserialize)]
-struct RpcRequest {
-    #[serde(default)]
-    jsonrpc: Option<String>,
-    #[serde(default)]
-    id: Option<Value>,
-    #[serde(default)]
-    method: Option<String>,
-    #[serde(default)]
-    params: Option<Value>,
-}
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Outcome of handling one HTTP request body.
 #[derive(Debug)]
@@ -53,44 +40,38 @@ pub async fn handle(store: &SharedStore, body: &[u8]) -> Outcome {
             ))
         }
     };
-    if value.is_array() {
-        return Outcome::Response(error_response(
-            Value::Null,
-            -32600,
-            "batch requests are not supported",
-        ));
-    }
-    let request: RpcRequest = match serde_json::from_value(value) {
-        Ok(r) => r,
-        Err(e) => {
+    let id = match value.get("id") {
+        None => Value::Null,
+        Some(id) if id.is_string() || id.is_i64() || id.is_u64() => id.clone(),
+        Some(_) => {
             return Outcome::Response(error_response(
                 Value::Null,
                 -32600,
-                format!("invalid request: {e}"),
+                "id must be a string or integer",
             ))
         }
     };
-    let id = request.id.clone().unwrap_or(Value::Null);
-    let is_notification = request.id.is_none();
-    if request.jsonrpc.as_deref() != Some("2.0") {
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Outcome::Response(error_response(id, -32600, "jsonrpc must be \"2.0\""));
     }
-    let Some(method) = request.method.as_deref() else {
+    let Some(method) = value.get("method").and_then(Value::as_str) else {
         return Outcome::Response(error_response(id, -32600, "missing method"));
     };
-
-    if is_notification {
-        // Notifications never get a response body.
+    if id.is_null() {
         return Outcome::Accepted;
     }
+    let params = value.get("params");
 
     match method {
-        "initialize" => Outcome::Response(result_response(id, initialize(request.params.as_ref()))),
+        "initialize" => match initialize(params) {
+            Ok(result) => Outcome::Response(result_response(id, result)),
+            Err(message) => Outcome::Response(error_response(id, -32602, message)),
+        },
         "ping" => Outcome::Response(result_response(id, json!({}))),
         "tools/list" => {
             Outcome::Response(result_response(id, json!({ "tools": tool_definitions() })))
         }
-        "tools/call" => match call_tool(store, request.params.as_ref()).await {
+        "tools/call" => match call_tool(store, params).await {
             Ok(result) => Outcome::Response(result_response(id, result)),
             Err(message) => Outcome::Response(error_response(id, -32602, message)),
         },
@@ -102,20 +83,26 @@ pub async fn handle(store: &SharedStore, body: &[u8]) -> Outcome {
     }
 }
 
-fn initialize(params: Option<&Value>) -> Value {
-    let requested = params
-        .and_then(|p| p.get("protocolVersion"))
-        .and_then(Value::as_str);
-    let version = match requested {
-        Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v,
-        _ => SUPPORTED_PROTOCOL_VERSIONS[0],
-    };
-    json!({
-        "protocolVersion": version,
+fn initialize(params: Option<&Value>) -> Result<Value, &'static str> {
+    let params = params.ok_or("missing initialize params")?;
+    let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    if !nonempty(&params["protocolVersion"]) {
+        return Err("protocolVersion must be a non-empty string");
+    }
+    if !params["capabilities"].is_object() {
+        return Err("capabilities must be an object");
+    }
+    let client = &params["clientInfo"];
+    if !nonempty(&client["name"]) || !nonempty(&client["version"]) {
+        return Err("clientInfo requires non-empty strings for name and version");
+    }
+    // Offer our only supported version even if the client requested a different one.
+    Ok(json!({
+        "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
         "instructions": "Shared memory and task board for multiple agents. Use format=brief or format=index to save context tokens.",
-    })
+    }))
 }
 
 fn format_schema() -> Value {
