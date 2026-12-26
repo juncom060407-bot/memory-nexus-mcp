@@ -23,6 +23,7 @@ use crate::model::*;
 
 pub const STATE_FILE: &str = "nexus-state.json";
 pub const SUMMARY_FILE: &str = "MEMORY_SUMMARY.md";
+pub const LOCK_FILE: &str = ".nexus.lock";
 const SUMMARY_RECENT: usize = 50;
 
 #[derive(Debug)]
@@ -94,14 +95,17 @@ pub struct TaskInput {
 
 pub struct Store {
     data_dir: PathBuf,
-    state: RwLock<Snapshot>,
+    state: Arc<RwLock<Arc<Snapshot>>>,
+    _lock: File,
 }
 
 impl Store {
-    /// Open (or create) the data directory and load the persisted snapshot.
+    /// Open (or create) the data directory, acquire an exclusive process lock,
+    /// and load the persisted snapshot.
     pub fn open(data_dir: impl Into<PathBuf>) -> io::Result<Self> {
         let data_dir = data_dir.into();
         prepare_data_dir(&data_dir)?;
+        let lock = acquire_dir_lock(&data_dir)?;
         let path = data_dir.join(STATE_FILE);
         let state = match fs::read(&path) {
             Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Snapshot::default(),
@@ -116,7 +120,8 @@ impl Store {
         };
         Ok(Self {
             data_dir,
-            state: RwLock::new(state),
+            state: Arc::new(RwLock::new(Arc::new(state))),
+            _lock: lock,
         })
     }
 
@@ -130,16 +135,27 @@ impl Store {
         &self,
         mutate: impl FnOnce(&mut Snapshot) -> StoreResult<T>,
     ) -> StoreResult<T> {
-        let mut guard = self.state.write().await;
-        let mut next = guard.clone();
+        let mut guard = self.state.clone().write_owned().await;
+        let mut next = (**guard).clone();
         let out = mutate(&mut next)?;
+        let next = Arc::new(next);
         let dir = self.data_dir.clone();
-        let to_write = next.clone();
-        tokio::task::spawn_blocking(move || persist(&dir, &to_write))
-            .await
-            .map_err(|e| StoreError::Io(format!("persistence task failed: {e}")))?
-            .map_err(|e| StoreError::Io(format!("failed to persist state: {e}")))?;
-        *guard = next;
+        tokio::task::spawn_blocking(move || {
+            atomic_write_json(&dir.join(STATE_FILE), next.as_ref())?;
+            // Commit point: STATE_FILE is durably renamed on disk, so update memory
+            // before refreshing the derived Markdown summary. Moving the owned write
+            // guard into spawn_blocking also guarantees cancellation safety.
+            *guard = Arc::clone(&next);
+            if let Err(e) =
+                atomic_write_text(&dir.join(SUMMARY_FILE), &render_summary(next.as_ref()))
+            {
+                eprintln!("warning: failed to refresh {SUMMARY_FILE}: {e}");
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await
+        .map_err(|e| StoreError::Io(format!("persistence task failed: {e}")))?
+        .map_err(|e| StoreError::Io(format!("failed to persist state: {e}")))?;
         Ok(out)
     }
 
@@ -326,11 +342,14 @@ impl Store {
                     task.status.as_str()
                 )));
             }
-            if let (Some(agent), Some(owner)) = (agent.as_deref(), task.assignee.as_deref()) {
-                if agent != owner {
-                    return Err(StoreError::Conflict(format!(
-                        "task '{id}' is claimed by {owner}; only the assignee can complete it"
-                    )));
+            if let Some(owner) = task.assignee.as_deref() {
+                match agent.as_deref() {
+                    Some(caller) if caller == owner => {}
+                    Some(_) | None => {
+                        return Err(StoreError::Conflict(format!(
+                            "task '{id}' is claimed by {owner}; only the assignee can complete it"
+                        )));
+                    }
                 }
             }
             task.status = TaskStatus::Completed;
@@ -523,9 +542,28 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn persist(dir: &Path, state: &Snapshot) -> io::Result<()> {
-    atomic_write_json(&dir.join(STATE_FILE), state)?;
-    atomic_write_text(&dir.join(SUMMARY_FILE), &render_summary(state))
+fn acquire_dir_lock(dir: &Path) -> io::Result<File> {
+    let lock_path = dir.join(LOCK_FILE);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "data directory {} is already locked by another process ({})",
+                dir.display(),
+                lock_path.display()
+            ),
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 fn one_line(text: &str) -> String {

@@ -559,3 +559,239 @@ async fn corrupt_state_file_is_not_silently_discarded() {
     fs::write(dir.path().join(STATE_FILE), "{ broken").unwrap();
     assert!(Store::open(dir.path()).is_err());
 }
+
+#[test]
+fn second_store_open_on_same_dir_fails_due_to_exclusive_lock() {
+    let dir = TempDir::new();
+    let first = Store::open(dir.path()).unwrap();
+    let err = Store::open(dir.path())
+        .err()
+        .expect("second open must fail while lock is held");
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    drop(first);
+    // Once dropped, the OS releases the lock and reopening succeeds cleanly.
+    let reopened = Store::open(dir.path());
+    assert!(reopened.is_ok());
+}
+
+#[tokio::test]
+async fn concurrent_task_claims_allow_exactly_one_winner() {
+    let dir = TempDir::new();
+    let app = app(dir.path(), None);
+
+    let created = structured(
+        &call(
+            &app,
+            "board_task",
+            json!({ "action": "create", "title": "Contended task", "agent": "lead" }),
+        )
+        .await,
+    );
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let app_clone = app.clone();
+        let id_clone = task_id.clone();
+        handles.push(tokio::spawn(async move {
+            call(
+                &app_clone,
+                "board_task",
+                json!({ "action": "claim", "id": id_clone, "agent": format!("worker-{i}") }),
+            )
+            .await
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
+    for h in handles {
+        let res = h.await.unwrap();
+        if is_tool_error(&res) {
+            conflicts += 1;
+        } else {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(conflicts, 15);
+}
+
+#[tokio::test]
+async fn complete_requires_matching_assignee_and_rejects_missing_agent() {
+    let dir = TempDir::new();
+    let app = app(dir.path(), None);
+
+    let created = structured(
+        &call(
+            &app,
+            "board_task",
+            json!({ "action": "create", "title": "Owned task", "agent": "lead" }),
+        )
+        .await,
+    );
+    let id = created["task"]["id"].as_str().unwrap().to_string();
+    structured(
+        &call(
+            &app,
+            "board_task",
+            json!({ "action": "claim", "id": id, "agent": "worker-1" }),
+        )
+        .await,
+    );
+
+    // Omitting agent must NOT bypass assignee verification.
+    let missing_agent = call(
+        &app,
+        "board_task",
+        json!({ "action": "complete", "id": id }),
+    )
+    .await;
+    assert!(is_tool_error(&missing_agent), "{missing_agent}");
+
+    // Matching assignee succeeds.
+    let ok = structured(
+        &call(
+            &app,
+            "board_task",
+            json!({ "action": "complete", "id": id, "agent": "worker-1", "result": "verified" }),
+        )
+        .await,
+    );
+    assert_eq!(ok["task"]["status"], "completed");
+}
+
+#[tokio::test]
+async fn oversized_mcp_body_returns_413_payload_too_large() {
+    let dir = TempDir::new();
+    let app = app(dir.path(), None);
+    let oversized = vec![b'a'; memory_nexus_mcp::server::MAX_BODY_BYTES + 128];
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn bearer_auth_is_case_insensitive_and_rejects_blank_tokens() {
+    let dir = TempDir::new();
+    let app = app(dir.path(), Some("s3cr3t-token"));
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+
+    for (header_val, expected) in [
+        ("BEARER s3cr3t-token", StatusCode::OK),
+        ("bearer   s3cr3t-token  ", StatusCode::OK),
+        ("Bearer   ", StatusCode::UNAUTHORIZED),
+        ("Basic s3cr3t-token", StatusCode::UNAUTHORIZED),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, header_val)
+                    .body(Body::from(ping.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected, "header={header_val}");
+    }
+}
+
+#[tokio::test]
+async fn state_commit_survives_summary_file_write_failure() {
+    let dir = TempDir::new();
+    // Create a directory at MEMORY_SUMMARY.md so atomic rename over it fails.
+    fs::create_dir(dir.path().join(SUMMARY_FILE)).unwrap();
+
+    let app = app(dir.path(), None);
+    let saved = structured(
+        &call(
+            &app,
+            "memory_remember",
+            json!({ "title": "Durable item", "content": "state file must remain committed" }),
+        )
+        .await,
+    );
+    let id = saved["memory"]["id"].as_str().unwrap().to_string();
+
+    // In-memory state and nexus-state.json both reflect the committed record.
+    let recall = structured(&call(&app, "memory_recall", json!({})).await);
+    assert_eq!(recall["count"], 1);
+    assert_eq!(recall["memories"][0]["id"], id);
+
+    let raw = fs::read_to_string(dir.path().join(STATE_FILE)).unwrap();
+    assert!(raw.contains(&id));
+}
+
+#[tokio::test]
+async fn token_saving_formats_shrink_payload_monotonically_for_100_memories() {
+    let dir = TempDir::new();
+    let app = app(dir.path(), None);
+    let body = "Detailed architectural note covering concurrency invariants, crash recovery, and persistence trade-offs. ".repeat(12);
+
+    for i in 0..100 {
+        structured(
+            &call(
+                &app,
+                "memory_remember",
+                json!({
+                    "title": format!("Design decision #{i:03}"),
+                    "content": body,
+                    "tags": ["architecture", "rust", "mcp"],
+                    "author": "agent-alpha",
+                    "pinned": i < 5
+                }),
+            )
+            .await,
+        );
+    }
+
+    let full = structured(
+        &call(
+            &app,
+            "memory_recall",
+            json!({ "limit": 100, "format": "full" }),
+        )
+        .await,
+    );
+    let brief = structured(
+        &call(
+            &app,
+            "memory_recall",
+            json!({ "limit": 100, "format": "brief" }),
+        )
+        .await,
+    );
+    let index = structured(
+        &call(
+            &app,
+            "memory_recall",
+            json!({ "limit": 100, "format": "index" }),
+        )
+        .await,
+    );
+
+    let full_bytes = serde_json::to_string(&full).unwrap().len();
+    let brief_bytes = serde_json::to_string(&brief).unwrap().len();
+    let index_bytes = serde_json::to_string(&index).unwrap().len();
+
+    println!(
+        "MEASURED_100_MEMORIES full_bytes={full_bytes} brief_bytes={brief_bytes} index_bytes={index_bytes}"
+    );
+    assert!(index_bytes < brief_bytes);
+    assert!(brief_bytes < full_bytes);
+    assert!(brief_bytes * 2 < full_bytes);
+    assert!(index_bytes * 4 < full_bytes);
+}

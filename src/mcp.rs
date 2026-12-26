@@ -197,7 +197,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "id": { "type": "string", "description": "Task id (claim, complete, cancel, get)." },
                     "title": { "type": "string", "description": "Task title (create)." },
                     "description": { "type": "string", "description": "Task details (create)." },
-                    "agent": { "type": "string", "description": "Calling agent name (creator on create, required on claim, optional ownership check on complete)." },
+                    "agent": { "type": "string", "description": "Calling agent name (creator on create, required on claim, required assignee match on complete)." },
                     "result": { "type": "string", "description": "Result note (complete) or reason (cancel)." },
                     "status": { "type": "string", "enum": ["open", "claimed", "completed", "cancelled"], "description": "Status filter (list)." },
                     "limit": limit_schema(),

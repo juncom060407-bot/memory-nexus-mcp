@@ -1,9 +1,9 @@
-//! HTTP layer: routes, optional Bearer authentication and health checks.
+//! HTTP layer: `POST /mcp`, `GET /health` and optional Bearer authentication.
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,10 +15,12 @@ use subtle::ConstantTimeEq;
 use crate::mcp::{self, Outcome};
 use crate::storage::SharedStore;
 
+/// Maximum accepted HTTP request body size for `POST /mcp` (1 MiB).
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: SharedStore,
-    /// SHA-256 digest of the configured token, if authentication is enabled.
     token_digest: Option<[u8; 32]>,
 }
 
@@ -38,7 +40,7 @@ impl AppState {
         self.token_digest.is_some()
     }
 
-    /// Constant-time check of the `Authorization: Bearer <token>` header.
+    /// Constant-time check of the `Authorization: Bearer <token>` header (RFC 9110).
     fn authorized(&self, headers: &HeaderMap) -> bool {
         let Some(expected) = &self.token_digest else {
             return true;
@@ -49,14 +51,18 @@ impl AppState {
         else {
             return false;
         };
-        let Some((scheme, presented)) = value.split_once(' ') else {
+        let Some((scheme, presented)) = value.trim().split_once(char::is_whitespace) else {
             return false;
         };
         if !scheme.eq_ignore_ascii_case("bearer") {
             return false;
         }
-        let presented: [u8; 32] = Sha256::digest(presented.trim().as_bytes()).into();
-        bool::from(presented.ct_eq(expected))
+        let presented = presented.trim();
+        if presented.is_empty() {
+            return false;
+        }
+        let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        bool::from(digest.ct_eq(expected))
     }
 }
 
@@ -64,6 +70,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/mcp", post(mcp_endpoint))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(Arc::new(state))
 }
 

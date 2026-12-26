@@ -1,6 +1,8 @@
 //! memory-nexus-mcp: a lightweight MCP server for multi-agent shared memory
 //! and asynchronous task coordination.
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,6 +52,13 @@ async fn main() {
         }
     };
 
+    if token.is_none() && !bind.ip().is_loopback() {
+        eprintln!(
+            "error: refusing to bind non-loopback address {bind} without authentication; set MEMORY_NEXUS_TOKEN"
+        );
+        std::process::exit(2);
+    }
+
     if cli.dry_run {
         if let Err(e) = prepare_data_dir(&cli.data_dir) {
             eprintln!(
@@ -73,7 +82,7 @@ async fn main() {
             if token.is_some() {
                 "enabled (bearer token)"
             } else {
-                "disabled (no MEMORY_NEXUS_TOKEN)"
+                "disabled (loopback only; set MEMORY_NEXUS_TOKEN for auth)"
             }
         );
         return;
@@ -92,13 +101,8 @@ async fn main() {
 
     if token.is_none() {
         eprintln!(
-            "warning: MEMORY_NEXUS_TOKEN is not set; running in local development mode without authentication"
+            "warning: MEMORY_NEXUS_TOKEN is not set; running on loopback without authentication"
         );
-        if !bind.ip().is_loopback() {
-            eprintln!(
-                "warning: listening on a non-loopback address without authentication; set MEMORY_NEXUS_TOKEN"
-            );
-        }
     }
 
     let state = AppState::new(store, token.as_deref());
@@ -139,7 +143,7 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
     tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
 }
