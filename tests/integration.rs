@@ -259,12 +259,15 @@ async fn rpc_ids_and_initialize_params_are_validated() {
     init["params"] = json!({
         "protocolVersion":"other", "capabilities":{}, "clientInfo":{"name":"test","version":"1"}
     });
-    let (_, body) = rpc(&app, init.clone(), None).await;
+    let (status, body) = rpc(&app, init.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(body["id"], -1);
     assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
 
     for (field, invalid) in [
+        ("protocolVersion", Value::Null),
         ("protocolVersion", json!(123)),
+        ("protocolVersion", json!("")),
         ("protocolVersion", json!(" ")),
         ("capabilities", json!([])),
         ("clientInfo", json!({"name":"test"})),
@@ -284,6 +287,28 @@ async fn rpc_ids_and_initialize_params_are_validated() {
             assert_eq!(body["id"], -1);
         }
     }
+}
+
+#[tokio::test]
+async fn initialize_negotiates_an_unsupported_version_but_http_headers_do_not() {
+    let dir = TempDir::new();
+    let app = app(dir.path(), None);
+    let requested = "2025-03-26";
+    let init = json!({
+        "jsonrpc":"2.0", "id":1, "method":"initialize",
+        "params":{
+            "protocolVersion":requested, "capabilities":{},
+            "clientInfo":{"name":"test","version":"1"}
+        }
+    });
+    let (status, body) = rpc(&app, init, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
+
+    let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+    let headers = [JSON, ("mcp-protocol-version", requested)];
+    assert_eq!(post(&app, ping, &headers).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(post(&app, ping, &[JSON, VERSION]).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -780,6 +805,7 @@ fn snapshot_rejects_invalid_task_ownership() {
     for (status, assignee) in [
         ("claimed", None),
         ("claimed", Some(" ")),
+        ("claimed", Some(" worker ")),
         ("completed", None),
         ("open", Some("worker")),
     ] {
@@ -794,6 +820,29 @@ fn snapshot_rejects_invalid_task_ownership() {
         let err = Store::open(dir.path()).err().expect("invalid task");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("assignee"));
+    }
+}
+
+#[test]
+fn snapshot_rejects_ids_that_cannot_be_looked_up() {
+    let dir = TempDir::new();
+    let path = dir.path().join(STATE_FILE);
+    for id in ["", " ", " padded", "padded\t"] {
+        for snapshot in [
+            json!({"memories":[], "tasks":[{
+                "id":id, "title":"Test", "status":"claimed", "created_by":"agent",
+                "assignee":"worker", "created_at":"now", "updated_at":"now"
+            }]}),
+            json!({"tasks":[], "memories":[{
+                "id":id, "title":"Test", "content":"Test", "author":"agent",
+                "created_at":"now", "updated_at":"now"
+            }]}),
+        ] {
+            fs::write(&path, snapshot.to_string()).unwrap();
+            let err = Store::open(dir.path()).err().expect("invalid id");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("id must"), "{err}");
+        }
     }
 }
 

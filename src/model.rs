@@ -86,9 +86,16 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn validate(&self) -> Result<(), String> {
+        // Lookups and completion trim caller input before comparing it to stored values.
+        for memory in &self.memories {
+            validate_snapshot_id("memory", &memory.id)?;
+        }
         for task in &self.tasks {
-            if let Some(owner) = &task.assignee {
-                clean_required_name("assignee", Some(owner))?;
+            validate_snapshot_id("task", &task.id)?;
+            if let Some(owner) = task.assignee.as_deref() {
+                if clean_required_name("assignee", Some(owner))? != owner {
+                    return Err("assignee must not have leading or trailing whitespace".into());
+                }
             }
             match task.status {
                 TaskStatus::Open if task.assignee.is_some() => {
@@ -108,6 +115,13 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+fn validate_snapshot_id(kind: &str, id: &str) -> Result<(), String> {
+    if id.is_empty() || id.trim() != id {
+        return Err(format!("{kind} id must be non-empty and trimmed"));
+    }
+    Ok(())
 }
 
 /// Output verbosity. `brief` and `index` reduce LLM context usage.
